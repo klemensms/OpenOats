@@ -53,6 +53,7 @@ final class LiveTranscriptWriter: @unchecked Sendable {
 
         guard let data = line.data(using: .utf8) else { return }
         fileHandle?.write(data)
+        fileHandle?.synchronizeFile()  // Flush to disk immediately for live monitoring
     }
 
     func finalize(duration: TimeInterval, participants: [String]) throws {

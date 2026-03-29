@@ -3,264 +3,271 @@ import os
 
 // MARK: - Speaker Identifier
 
-/// Identifies which AssemblyAI speaker label corresponds to the local user
-/// by comparing mic vs system audio energy for each segment's time range.
 struct SpeakerIdentifier: Sendable {
-    struct Result: Sendable {
-        let label: String
-        let isLocalUser: Bool
-    }
-
+    struct Result: Sendable { let label: String; let isLocalUser: Bool }
     private var micBuffer: [(offset: Int, samples: [Float])] = []
     private var sysBuffer: [(offset: Int, samples: [Float])] = []
     private var localUserLabel: String?
 
     mutating func feedMicBuffer(_ samples: [Float], at offset: Int) {
-        micBuffer.append((offset, samples))
-        let maxSamples = 60 * 16000
-        trimBuffer(&micBuffer, maxSamples: maxSamples)
+        micBuffer.append((offset, samples)); trimBuffer(&micBuffer, maxSamples: 60 * 16000)
     }
-
     mutating func feedSystemBuffer(_ samples: [Float], at offset: Int) {
-        sysBuffer.append((offset, samples))
-        let maxSamples = 60 * 16000
-        trimBuffer(&sysBuffer, maxSamples: maxSamples)
+        sysBuffer.append((offset, samples)); trimBuffer(&sysBuffer, maxSamples: 60 * 16000)
     }
-
-    mutating func identifySpeaker(label: String, from startSample: Int, to endSample: Int) -> Result {
-        if let localLabel = localUserLabel {
-            return Result(label: label, isLocalUser: label == localLabel)
-        }
-
-        let micRMS = rms(from: micBuffer, start: startSample, end: endSample)
-        let sysRMS = rms(from: sysBuffer, start: startSample, end: endSample)
-
-        if micRMS > sysRMS * 2.0 && micRMS > 0.01 {
-            localUserLabel = label
-            return Result(label: label, isLocalUser: true)
-        }
-
+    mutating func identifySpeaker(label: String, from s: Int, to e: Int) -> Result {
+        if let l = localUserLabel { return Result(label: label, isLocalUser: label == l) }
+        let m = rms(from: micBuffer, start: s, end: e)
+        let y = rms(from: sysBuffer, start: s, end: e)
+        if m > y * 2.0 && m > 0.01 { localUserLabel = label; return Result(label: label, isLocalUser: true) }
         return Result(label: label, isLocalUser: false)
     }
-
-    private func rms(from buffer: [(offset: Int, samples: [Float])], start: Int, end: Int) -> Float {
-        var sum: Float = 0
-        var count = 0
-        for entry in buffer {
-            let entryEnd = entry.offset + entry.samples.count
-            guard entryEnd > start && entry.offset < end else { continue }
-            let lo = max(0, start - entry.offset)
-            let hi = min(entry.samples.count, end - entry.offset)
-            for i in lo..<hi {
-                sum += entry.samples[i] * entry.samples[i]
-                count += 1
-            }
-        }
-        guard count > 0 else { return 0 }
-        return sqrt(sum / Float(count))
+    private func rms(from buf: [(offset: Int, samples: [Float])], start: Int, end: Int) -> Float {
+        var sum: Float = 0; var c = 0
+        for e in buf { let ee = e.offset + e.samples.count; guard ee > start && e.offset < end else { continue }
+            let lo = max(0, start - e.offset); let hi = min(e.samples.count, end - e.offset)
+            for i in lo..<hi { sum += e.samples[i] * e.samples[i]; c += 1 } }
+        guard c > 0 else { return 0 }; return sqrt(sum / Float(c))
     }
-
-    private func trimBuffer(_ buffer: inout [(offset: Int, samples: [Float])], maxSamples: Int) {
-        var total = buffer.reduce(0) { $0 + $1.samples.count }
-        while total > maxSamples, !buffer.isEmpty {
-            total -= buffer.removeFirst().samples.count
-        }
+    private func trimBuffer(_ b: inout [(offset: Int, samples: [Float])], maxSamples: Int) {
+        var t = b.reduce(0) { $0 + $1.samples.count }
+        while t > maxSamples, !b.isEmpty { t -= b.removeFirst().samples.count }
     }
 }
 
-// MARK: - AssemblyAI Backend
+// MARK: - AssemblyAI Backend (Python Bridge)
 
-/// Cloud transcription backend using AssemblyAI's real-time streaming WebSocket API
-/// with speaker diarization.
-/// @unchecked Sendable: mutable state is guarded by sequential access from transcribe() calls.
+/// Cloud transcription backend using a Python subprocess bridge to AssemblyAI's
+/// Universal-Streaming v3 WebSocket API. URLSessionWebSocketTask has a known issue
+/// where the socket disconnects after the second send; the Python `websockets` library
+/// handles this correctly.
+///
+/// Architecture:
+/// - `prepare()` spawns `assemblyai-ws-bridge.py` as a subprocess
+/// - `transcribe()` writes raw PCM16 to the subprocess's stdin
+/// - A background thread reads JSON transcript lines from stdout
+/// - `disconnect()` closes stdin which triggers a clean shutdown
 final class AssemblyAIBackend: TranscriptionBackend, @unchecked Sendable {
     let displayName = "AssemblyAI"
-
-    /// Display name for the local user in transcripts.
     var localUserName = "You"
 
     private let apiKey: String
     private let logger = Logger(subsystem: "com.openoats", category: "AssemblyAIBackend")
 
-    private var webSocketTask: URLSessionWebSocketTask?
-    private var session: URLSession?
+    private var process: Process?
+    private var stdinPipe: Pipe?
     private var isPrepared = false
-    private var speakerIdentifier = SpeakerIdentifier()
-    private var pendingTranscripts: [String] = []
     private var totalSamplesSent: Int = 0
+
+    private let speakerLock = NSLock()
+    private var speakerIdentifier = SpeakerIdentifier()
+
+    private let transcriptLock = NSLock()
+    private var pendingTranscripts: [String] = []
+
+    /// Path to the bridge script
+    private static let bridgeScriptPath = NSString("~/.claude/scripts/assemblyai-ws-bridge.py").expandingTildeInPath
 
     init(apiKey: String) {
         self.apiKey = apiKey
     }
 
     func checkStatus() -> BackendStatus {
-        if apiKey.isEmpty {
-            return .needsDownload(prompt: "AssemblyAI requires an API key. Set it in Settings → Transcription.")
-        }
-        return .ready
+        apiKey.isEmpty ? .needsDownload(prompt: "AssemblyAI requires an API key. Set it in Settings → Transcription.") : .ready
     }
 
     func prepare(onStatus: @Sendable (String) -> Void, onProgress: @escaping @Sendable (Double) -> Void) async throws {
         onStatus("Connecting to AssemblyAI...")
+        diagLog("[AAI] starting bridge subprocess...")
 
-        var components = URLComponents(string: "wss://api.assemblyai.com/v2/realtime/ws")!
-        components.queryItems = [
-            URLQueryItem(name: "sample_rate", value: "16000"),
-            URLQueryItem(name: "encoding", value: "pcm_s16le"),
-            URLQueryItem(name: "speaker_labels", value: "true"),
-        ]
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = [Self.bridgeScriptPath, "--api-key", apiKey]
 
-        var request = URLRequest(url: components.url!)
-        request.setValue(apiKey, forHTTPHeaderField: "Authorization")
+        let stdin = Pipe()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        proc.standardInput = stdin
+        proc.standardOutput = stdout
+        proc.standardError = stderr
 
-        let urlSession = URLSession(configuration: .default)
-        let task = urlSession.webSocketTask(with: request)
-        task.resume()
+        self.stdinPipe = stdin
+        self.process = proc
 
-        self.session = urlSession
-        self.webSocketTask = task
+        try proc.run()
+        diagLog("[AAI] bridge process started (pid: \(proc.processIdentifier))")
+
+        // Read stderr in background for diagnostics
+        DispatchQueue.global(qos: .utility).async {
+            let data = stderr.fileHandleForReading.readDataToEndOfFile()
+            if let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                for line in text.split(separator: "\n") {
+                    diagLog("[AAI-bridge] \(line)")
+                }
+            }
+        }
+
+        // Read stdout for transcript lines in background
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let handle = stdout.fileHandleForReading
+            var buffer = Data()
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }  // EOF
+                buffer.append(chunk)
+                // Process complete lines
+                while let newlineRange = buffer.range(of: Data("\n".utf8)) {
+                    let lineData = buffer[buffer.startIndex..<newlineRange.lowerBound]
+                    buffer.removeSubrange(buffer.startIndex...newlineRange.lowerBound)
+                    guard let line = String(data: lineData, encoding: .utf8), !line.isEmpty else { continue }
+                    self?.handleOutputLine(line)
+                }
+            }
+            diagLog("[AAI] stdout reader finished")
+        }
+
+        // Wait for the "ready" signal from the bridge
+        let ready: Bool = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global().async {
+                // Poll for ready signal (timeout 10s)
+                let deadline = Date().addingTimeInterval(10)
+                while Date() < deadline {
+                    self.transcriptLock.lock()
+                    let hasReady = self.pendingTranscripts.contains(where: { $0 == "__READY__" })
+                    if hasReady { self.pendingTranscripts.removeAll(where: { $0 == "__READY__" }) }
+                    self.transcriptLock.unlock()
+                    if hasReady {
+                        cont.resume(returning: true)
+                        return
+                    }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                cont.resume(throwing: TranscriptionBackendError.notPrepared)
+            }
+        }
+
         self.isPrepared = true
-
-        // Start the receive loop
-        startReceiving()
-
         onStatus("Connected to AssemblyAI")
         onProgress(1.0)
+        diagLog("[AAI] bridge ready, prepared=true")
     }
 
     func transcribe(_ samples: [Float], locale: Locale, previousContext: String? = nil) async throws -> String {
-        guard isPrepared, let webSocketTask else {
+        guard isPrepared, let pipe = stdinPipe else {
             throw TranscriptionBackendError.notPrepared
         }
 
-        // Convert Float32 samples to PCM16 (Int16) and base64 encode
+        // Write raw PCM16 to stdin
         let pcmData = samplesToPCM16(samples)
-        let base64String = pcmData.base64EncodedString()
-
-        let json: [String: Any] = ["audio_data": base64String]
-        let jsonData = try JSONSerialization.data(withJSONObject: json)
-        let jsonString = String(data: jsonData, encoding: .utf8) ?? "{}"
-
-        let message = URLSessionWebSocketTask.Message.string(jsonString)
-        try await webSocketTask.send(message)
+        pipe.fileHandleForWriting.write(pcmData)
 
         totalSamplesSent += samples.count
+        diagLog("[AAI] wrote \(pcmData.count) bytes to bridge, total: \(totalSamplesSent)")
 
-        // Return any pending transcripts that arrived via the receive loop
-        let result = pendingTranscripts.joined(separator: " ")
-        pendingTranscripts.removeAll()
-        return result
+        // Wait for bridge to process and produce transcripts
+        try await Task.sleep(for: .milliseconds(500))
+
+        return drainPendingTranscripts().joined(separator: " ")
     }
 
-    func clearModelCache() {
-        // Cloud backend — no local model cache to clear.
-    }
+    func clearModelCache() {}
 
-    // MARK: - Speaker Identification
-
-    /// Feed microphone audio buffer for speaker identification.
     func feedMicBuffer(_ samples: [Float], at offset: Int) {
-        speakerIdentifier.feedMicBuffer(samples, at: offset)
+        speakerLock.lock(); speakerIdentifier.feedMicBuffer(samples, at: offset); speakerLock.unlock()
     }
-
-    /// Feed system audio buffer for speaker identification.
     func feedSystemBuffer(_ samples: [Float], at offset: Int) {
-        speakerIdentifier.feedSystemBuffer(samples, at: offset)
+        speakerLock.lock(); speakerIdentifier.feedSystemBuffer(samples, at: offset); speakerLock.unlock()
     }
 
-    // MARK: - WebSocket Lifecycle
+    /// Write raw PCM16 data directly to the bridge's stdin.
+    func writeToBridge(_ data: Data) {
+        stdinPipe?.fileHandleForWriting.write(data)
+    }
 
-    /// Disconnect from the AssemblyAI WebSocket.
+    /// Close the bridge's stdin to trigger its flush cycle.
+    /// The bridge will send silence, wait for final transcripts, then exit.
+    func closeBridgeStdin() {
+        stdinPipe?.fileHandleForWriting.closeFile()
+        diagLog("[AAI] bridge stdin closed — waiting for flush")
+    }
+
+    /// Drain pending transcripts — called by the engine's polling loop.
+    func drainTranscripts() -> [String] {
+        drainPendingTranscripts()
+    }
+
     func disconnect() {
-        if let webSocketTask {
-            // Send terminate message per AssemblyAI protocol
-            let terminateMessage = "{\"terminate_session\": true}"
-            webSocketTask.send(.string(terminateMessage)) { [weak self] error in
-                if let error {
-                    self?.logger.warning("Error sending terminate: \(error.localizedDescription)")
-                }
+        // Close stdin — bridge will send terminate and exit
+        stdinPipe?.fileHandleForWriting.closeFile()
+        stdinPipe = nil
+        // Give it a moment to clean up, then force-kill if needed
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            if let proc = self?.process, proc.isRunning {
+                proc.terminate()
             }
-            webSocketTask.cancel(with: .normalClosure, reason: nil)
         }
-        self.webSocketTask = nil
-        self.session?.invalidateAndCancel()
-        self.session = nil
-        self.isPrepared = false
+        process = nil
+        isPrepared = false
+        diagLog("[AAI] disconnected")
     }
 
     // MARK: - Private
 
-    private func startReceiving() {
-        guard let webSocketTask else { return }
-
-        webSocketTask.receive { [weak self] result in
-            guard let self else { return }
-
-            switch result {
-            case .success(let message):
-                self.handleMessage(message)
-                self.startReceiving() // Continue listening
-            case .failure(let error):
-                self.logger.error("WebSocket receive error: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func handleMessage(_ message: URLSessionWebSocketTask.Message) {
-        guard case .string(let text) = message,
-              let data = text.data(using: .utf8),
+    private func handleOutputLine(_ line: String) {
+        guard let data = line.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
 
-        let messageType = json["message_type"] as? String
+        // Check for ready signal
+        if json["type"] as? String == "ready" {
+            transcriptLock.lock()
+            pendingTranscripts.append("__READY__")
+            transcriptLock.unlock()
+            return
+        }
 
-        // Only process FinalTranscript messages
-        guard messageType == "FinalTranscript" else { return }
+        // Parse transcript
+        guard let text = json["text"] as? String, !text.isEmpty else { return }
+        let speaker = json["speaker"] as? String ?? ""
 
-        guard let words = json["words"] as? [[String: Any]] else { return }
-
-        var segments: [(speaker: String, text: String)] = []
-
-        for word in words {
-            guard let text = word["text"] as? String,
-                  let speaker = word["speaker"] as? String else { continue }
-
-            let startMs = word["start"] as? Int ?? 0
-            let endMs = word["end"] as? Int ?? 0
-
-            // Convert milliseconds to sample offsets (16kHz)
-            let startSample = startMs * 16
-            let endSample = endMs * 16
-
+        // Apply speaker identification
+        var displayText: String
+        if !speaker.isEmpty {
+            speakerLock.lock()
             let result = speakerIdentifier.identifySpeaker(
                 label: speaker,
-                from: startSample,
-                to: endSample
+                from: max(0, totalSamplesSent - 80000),
+                to: totalSamplesSent
             )
-
-            let displayName = result.isLocalUser ? localUserName : "Speaker \(result.label)"
-
-            if let last = segments.last, last.speaker == displayName {
-                segments[segments.count - 1].text += " \(text)"
-            } else {
-                segments.append((speaker: displayName, text: text))
-            }
+            speakerLock.unlock()
+            let name = result.isLocalUser ? localUserName : "Speaker \(result.label)"
+            displayText = "[\(name)] \(text)"
+        } else {
+            displayText = text
         }
 
-        let transcript = segments.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
-        if !transcript.isEmpty {
-            pendingTranscripts.append(transcript)
-        }
+        transcriptLock.lock()
+        pendingTranscripts.append(displayText)
+        transcriptLock.unlock()
+        diagLog("[AAI] transcript: \(displayText.prefix(80))")
+    }
+
+    private nonisolated func drainPendingTranscripts() -> [String] {
+        transcriptLock.lock()
+        let r = pendingTranscripts.filter { $0 != "__READY__" }
+        pendingTranscripts.removeAll()
+        transcriptLock.unlock()
+        return r
     }
 
     private func samplesToPCM16(_ samples: [Float]) -> Data {
-        var data = Data(capacity: samples.count * 2)
-        for sample in samples {
-            let clamped = max(-1.0, min(1.0, sample))
-            var int16 = Int16(clamped * Float(Int16.max))
-            data.append(Data(bytes: &int16, count: 2))
+        var d = Data(capacity: samples.count * 2)
+        for s in samples {
+            let c = max(-1.0, min(1.0, s))
+            var i = Int16(c * Float(Int16.max))
+            d.append(Data(bytes: &i, count: 2))
         }
-        return data
+        return d
     }
 }

@@ -236,7 +236,8 @@ final class TranscriptionEngine {
 
             // Parakeet needs a separate backend for system audio (mutable decoder state).
             // Qwen3 is actor-based and thread-safe, so reuse the same instance.
-            if transcriptionModel == .qwen3ASR06B {
+            // AssemblyAI uses a merged stream with a single backend — no system backend needed.
+            if transcriptionModel == .qwen3ASR06B || transcriptionModel == .assemblyAI {
                 self.systemBackend = mic
             } else {
                 let sys = transcriptionModel.makeBackend(customVocabulary: vocab, apiKey: apiKey)
@@ -547,8 +548,32 @@ final class TranscriptionEngine {
         }
         diarizationManager = nil
 
-        // Finalize AssemblyAI resources
-        assemblyAIBackend?.disconnect()
+        // Finalize AssemblyAI resources:
+        // 1. Close the bridge's stdin (triggers silence flush + terminate in the bridge)
+        // 2. Wait for the bridge to finish processing
+        // 3. Drain final transcripts
+        if let aai = assemblyAIBackend {
+            diagLog("[ENGINE] closing bridge stdin and waiting for final transcripts...")
+            // Close stdin — bridge will send silence, wait 2s, flush, then exit
+            aai.closeBridgeStdin()
+            // Wait for bridge to complete its flush cycle (silence + 2s wait + processing)
+            try? await Task.sleep(for: .seconds(5))
+            // Drain any final transcripts that arrived
+            let finals = aai.drainTranscripts()
+            for text in finals {
+                let (speaker, cleanText) = Self.parseSpeakerText(text)
+                if !cleanText.isEmpty {
+                    let elapsed = Date.now.timeIntervalSince(sessionStartTime ?? .now)
+                    transcriptStore.append(Utterance(text: cleanText, speaker: speaker))
+                    liveTranscriptWriter?.appendUtterance(
+                        speaker: speaker.displayLabel,
+                        text: cleanText,
+                        timestamp: elapsed
+                    )
+                }
+            }
+            aai.disconnect()
+        }
         assemblyAIBackend = nil
         if let writer = liveTranscriptWriter, let startTime = sessionStartTime {
             let duration = Date.now.timeIntervalSince(startTime)
@@ -745,8 +770,7 @@ final class TranscriptionEngine {
             return
         }
 
-        let mixer = AudioMixer(backend: assemblyAIBackend)
-        self.audioMixer = mixer
+        let aaiBackend = assemblyAIBackend
 
         diagLog("[ENGINE-MERGED-1] starting system audio capture for merge...")
         let sysStreams: SystemAudioCapture.CaptureStreams
@@ -767,39 +791,69 @@ final class TranscriptionEngine {
             }
         }
 
+        // Merge mic + system audio into a single stream, then pipe to bridge.
+        // AssemblyAI handles VAD and endpointing — we send continuous audio.
+        let mixer = AudioMixer(backend: aaiBackend)
+        self.audioMixer = mixer
         let mergedStream = mixer.mergedStream(mic: micStream, system: sysStream)
 
-        guard let mergedTranscriber = makeTranscriber(
-            locale: locale,
-            speaker: .you,  // Speaker attribution handled by backend via parseSpeakerText
-            vadManager: vadManager,
-            onPartial: { text in
-                Task { @MainActor in store.volatileYouText = text }
-            },
-            onFinal: { [weak self] text in
-                Task { @MainActor in
-                    store.volatileYouText = ""
-                    let (speaker, cleanText) = Self.parseSpeakerText(text)
-                    store.append(Utterance(text: cleanText, speaker: speaker))
-                    let elapsed = Date.now.timeIntervalSince(startTime)
-                    writer?.appendUtterance(
-                        speaker: speaker.displayLabel,
-                        text: cleanText,
-                        timestamp: elapsed
-                    )
+        /// Convert AVAudioPCMBuffer to 16kHz mono PCM16 Data
+        nonisolated func bufferToPCM16(_ buffer: AVAudioPCMBuffer) -> Data? {
+            guard let channelData = buffer.floatChannelData else { return nil }
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0 else { return nil }
+            let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameCount))
+            let sourceSR = buffer.format.sampleRate
+            let targetSamples: [Float]
+            if abs(sourceSR - 16000) < 1 {
+                targetSamples = samples
+            } else {
+                let ratio = 16000.0 / sourceSR
+                let targetCount = Int(Double(frameCount) * ratio)
+                var resampled = [Float](repeating: 0, count: targetCount)
+                for i in 0..<targetCount {
+                    resampled[i] = samples[min(Int(Double(i) / ratio), frameCount - 1)]
                 }
+                targetSamples = resampled
             }
-        ) else {
-            lastError = "Failed to create merged transcriber. Try restarting."
-            isRunning = false
-            assetStatus = "Ready"
-            return
+            var data = Data(capacity: targetSamples.count * 2)
+            for s in targetSamples {
+                var int16 = Int16(max(-1.0, min(1.0, s)) * Float(Int16.max))
+                data.append(Data(bytes: &int16, count: 2))
+            }
+            return data
         }
 
-        diagLog("[ENGINE-MERGED-3] merged transcriber started")
+        // Single task: pipe merged audio to bridge
         micTask = Task.detached {
-            await mergedTranscriber.run(stream: mergedStream)
+            for await buffer in mergedStream {
+                if let pcm = bufferToPCM16(buffer) {
+                    aaiBackend?.writeToBridge(pcm)
+                }
+            }
         }
+
+        // Poll for transcripts from the bridge and append to store + writer
+        Task { @MainActor [weak self] in
+            while let self, self.isRunning {
+                let transcripts = aaiBackend?.drainTranscripts() ?? []
+                for text in transcripts {
+                    let (speaker, cleanText) = Self.parseSpeakerText(text)
+                    if !cleanText.isEmpty {
+                        let elapsed = Date.now.timeIntervalSince(startTime)
+                        store.append(Utterance(text: cleanText, speaker: speaker))
+                        writer?.appendUtterance(
+                            speaker: speaker.displayLabel,
+                            text: cleanText,
+                            timestamp: elapsed
+                        )
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+
+        diagLog("[ENGINE-MERGED-3] merged audio pipe to AssemblyAI bridge started")
     }
 
     /// Parse "[Speaker A] text" format from AssemblyAI backend into Speaker + clean text.
@@ -813,8 +867,11 @@ final class TranscriptionEngine {
         if label == "You" || label.contains("Klemens") || label.contains("Stelk") {
             return (.you, cleanText)
         } else if label.hasPrefix("Speaker ") {
-            let suffix = label.dropFirst("Speaker ".count)
-            if let first = suffix.first, first.isLetter {
+            let suffix = String(label.dropFirst("Speaker ".count))
+            // AssemblyAI labels: "A", "B", "C" (single letter) or "UNKNOWN"
+            if suffix == "UNKNOWN" || suffix.isEmpty {
+                return (.them, cleanText)
+            } else if suffix.count == 1, let first = suffix.first, first.isLetter {
                 let n = Int(first.asciiValue! - Character("A").asciiValue!) + 1
                 return (.remote(n), cleanText)
             }
@@ -954,6 +1011,9 @@ final class TranscriptionEngine {
     }
 
     private static func modelNeedsDownload(_ model: TranscriptionModel) -> Bool {
+        // AssemblyAI is a cloud backend — it never needs a model download.
+        // Its readiness depends on having an API key, which is checked at prepare() time.
+        if model == .assemblyAI { return false }
         let backend = model.makeBackend()
         if case .needsDownload = backend.checkStatus() {
             return true

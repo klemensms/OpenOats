@@ -9,8 +9,13 @@ final class AudioMixer: @unchecked Sendable {
     /// The AssemblyAI backend to feed mic samples to for speaker identification.
     private let backend: AssemblyAIBackend?
 
-    /// Cumulative sample offset for tracking position.
-    private var sampleOffset: Int = 0
+    /// Cumulative sample offset for tracking position — guarded by lock.
+    private let offsetLock = NSLock()
+    private var _sampleOffset: Int = 0
+    var sampleOffset: Int {
+        get { offsetLock.lock(); defer { offsetLock.unlock() }; return _sampleOffset }
+        set { offsetLock.lock(); defer { offsetLock.unlock() }; _sampleOffset = newValue }
+    }
 
     init(backend: AssemblyAIBackend? = nil) {
         self.backend = backend
@@ -26,6 +31,11 @@ final class AudioMixer: @unchecked Sendable {
         return result
     }
 
+    /// Wraps a non-Sendable AsyncStream so it can cross concurrency boundaries.
+    private struct StreamBox: @unchecked Sendable {
+        let stream: AsyncStream<AVAudioPCMBuffer>
+    }
+
     /// Create a merged AsyncStream from mic and system audio streams.
     /// Both streams are expected to produce buffers that will be processed
     /// by StreamingTranscriber (which handles resampling to 16kHz mono).
@@ -37,29 +47,28 @@ final class AudioMixer: @unchecked Sendable {
         system: AsyncStream<AVAudioPCMBuffer>
     ) -> AsyncStream<AVAudioPCMBuffer> {
         let (output, continuation) = AsyncStream<AVAudioPCMBuffer>.makeStream()
+        let micBox = StreamBox(stream: mic)
+        let sysBox = StreamBox(stream: system)
         let mixer = self
 
         Task {
-            nonisolated(unsafe) let safeMixer = mixer
-
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
-                    for await buffer in mic {
-                        // Forward mic samples for speaker identification
+                    for await buffer in micBox.stream {
                         if let channelData = buffer.floatChannelData {
                             let count = Int(buffer.frameLength)
                             let samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
-                            safeMixer.backend?.feedMicBuffer(samples, at: safeMixer.sampleOffset)
+                            mixer.backend?.feedMicBuffer(samples, at: mixer.sampleOffset)
                         }
                         nonisolated(unsafe) let b = buffer
                         continuation.yield(b)
                     }
                 }
                 group.addTask {
-                    for await buffer in system {
+                    for await buffer in sysBox.stream {
                         nonisolated(unsafe) let b = buffer
                         continuation.yield(b)
-                        safeMixer.sampleOffset += Int(buffer.frameLength)
+                        mixer.sampleOffset += Int(buffer.frameLength)
                     }
                 }
             }
