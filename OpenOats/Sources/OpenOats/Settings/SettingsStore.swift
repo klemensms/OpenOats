@@ -34,6 +34,17 @@ final class SettingsStore {
         }
     }
 
+    @ObservationIgnored nonisolated(unsafe) private var _assemblyAIApiKey: String = ""
+    var assemblyAIApiKey: String {
+        get { access(keyPath: \.assemblyAIApiKey); return _assemblyAIApiKey }
+        set {
+            withMutation(keyPath: \.assemblyAIApiKey) {
+                _assemblyAIApiKey = newValue
+                secretStore.save(key: "assemblyAIApiKey", value: newValue)
+            }
+        }
+    }
+
     @ObservationIgnored nonisolated(unsafe) private var _ollamaBaseURL: String
     var ollamaBaseURL: String {
         get { access(keyPath: \.ollamaBaseURL); return _ollamaBaseURL }
@@ -582,6 +593,7 @@ final class SettingsStore {
         // AI Settings
         self._llmProvider = LLMProvider(rawValue: defaults.string(forKey: "llmProvider") ?? "") ?? .openRouter
         self._openRouterApiKey = storage.secretStore.load(key: "openRouterApiKey") ?? ""
+        self._assemblyAIApiKey = storage.secretStore.load(key: "assemblyAIApiKey") ?? ""
         self._ollamaBaseURL = defaults.string(forKey: "ollamaBaseURL") ?? "http://localhost:11434"
         self._ollamaLLMModel = defaults.string(forKey: "ollamaLLMModel") ?? "qwen3:8b"
         self._ollamaEmbedModel = defaults.string(forKey: "ollamaEmbedModel") ?? "nomic-embed-text"

@@ -88,6 +88,7 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
     case whisperBase
     case whisperSmall
     case whisperLargeV3Turbo
+    case assemblyAI
 
     var id: String { rawValue }
 
@@ -99,6 +100,7 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
         case .whisperBase: "Whisper Base"
         case .whisperSmall: "Whisper Small"
         case .whisperLargeV3Turbo: "Whisper Large v3 Turbo"
+        case .assemblyAI: "AssemblyAI (Cloud)"
         }
     }
 
@@ -114,6 +116,8 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
             "Whisper Small requires a one-time model download (~244 MB)."
         case .whisperLargeV3Turbo:
             "Whisper Large v3 Turbo requires a one-time model download (~800 MB)."
+        case .assemblyAI:
+            "Streams audio to AssemblyAI for transcription ($0.57/hr with speaker diarization). Requires an API key."
         }
     }
 
@@ -127,6 +131,8 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
             "Language Hint"
         case .parakeetV2, .parakeetV3, .whisperBase, .whisperSmall, .whisperLargeV3Turbo:
             "Locale"
+        case .assemblyAI:
+            "Language"
         }
     }
 
@@ -142,6 +148,8 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
             "Whisper auto-detects speech language. This setting is still saved with the session and markdown export."
         case .whisperLargeV3Turbo:
             "Whisper Large v3 Turbo auto-detects speech language. This setting is saved with session metadata and markdown export."
+        case .assemblyAI:
+            "AssemblyAI auto-detects language. This setting is saved with session metadata."
         }
     }
 
@@ -155,7 +163,7 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
         }
     }
 
-    func makeBackend(customVocabulary: String = "") -> any TranscriptionBackend {
+    func makeBackend(customVocabulary: String = "", apiKey: String = "") -> any TranscriptionBackend {
         switch self {
         case .parakeetV2: return ParakeetBackend(version: .v2, customVocabulary: customVocabulary)
         case .parakeetV3: return ParakeetBackend(version: .v3, customVocabulary: customVocabulary)
@@ -163,6 +171,7 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
         case .whisperBase: return WhisperKitBackend(variant: .base)
         case .whisperSmall: return WhisperKitBackend(variant: .small)
         case .whisperLargeV3Turbo: return WhisperKitBackend(variant: .largeV3Turbo)
+        case .assemblyAI: return AssemblyAIBackend(apiKey: apiKey)
         }
     }
 
@@ -172,7 +181,7 @@ enum TranscriptionModel: String, CaseIterable, Identifiable {
         switch self {
         case .whisperBase, .whisperSmall, .whisperLargeV3Turbo:
             10 * 16_000
-        case .parakeetV2, .parakeetV3, .qwen3ASR06B:
+        case .parakeetV2, .parakeetV3, .qwen3ASR06B, .assemblyAI:
             5 * 16_000
         }
     }

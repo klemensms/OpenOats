@@ -126,6 +126,15 @@ final class TranscriptionEngine {
     /// Speaker diarization manager for system audio (nil when diarization is disabled).
     private var diarizationManager: DiarizationManager?
 
+    /// Live transcript writer for AssemblyAI mode (nil when not using cloud transcription).
+    private var liveTranscriptWriter: LiveTranscriptWriter?
+    /// Audio mixer for merging mic + system streams in AssemblyAI mode.
+    private var audioMixer: AudioMixer?
+    /// Typed reference to AssemblyAI backend for disconnect/mic-feed (nil for local backends).
+    private var assemblyAIBackend: AssemblyAIBackend?
+    /// Session start time for elapsed timestamp calculations in AssemblyAI mode.
+    private var sessionStartTime: Date?
+
     /// Tracks the resolved mic device ID currently in use.
     private var currentMicDeviceID: AudioDeviceID = 0
 
@@ -209,7 +218,8 @@ final class TranscriptionEngine {
         diagLog("[ENGINE-1] loading transcription model \(transcriptionModel.rawValue)...")
         do {
             let vocab = settings.transcriptionCustomVocabulary
-            let mic = transcriptionModel.makeBackend(customVocabulary: vocab)
+            let apiKey = settings.assemblyAIApiKey
+            let mic = transcriptionModel.makeBackend(customVocabulary: vocab, apiKey: apiKey)
             try await mic.prepare(
                 onStatus: { [weak self] status in
                     Task { @MainActor in
@@ -229,7 +239,7 @@ final class TranscriptionEngine {
             if transcriptionModel == .qwen3ASR06B {
                 self.systemBackend = mic
             } else {
-                let sys = transcriptionModel.makeBackend(customVocabulary: vocab)
+                let sys = transcriptionModel.makeBackend(customVocabulary: vocab, apiKey: apiKey)
                 try await sys.prepare { _ in }
                 self.systemBackend = sys
             }
@@ -250,6 +260,18 @@ final class TranscriptionEngine {
                 diagLog("[ENGINE-1c] diarization model loaded")
             } else {
                 self.diarizationManager = nil
+            }
+
+            // Configure AssemblyAI-specific resources
+            if transcriptionModel == .assemblyAI, let aaiBackend = mic as? AssemblyAIBackend {
+                self.assemblyAIBackend = aaiBackend
+                let transcriptsDir = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Obsidian/transcripts")
+                let writer = LiveTranscriptWriter(outputDirectory: transcriptsDir, title: "Meeting")
+                try writer.start()
+                self.liveTranscriptWriter = writer
+                self.sessionStartTime = .now
+                diagLog("[ENGINE-1d] AssemblyAI backend configured, live transcript started")
             }
 
             needsModelDownload = false
@@ -294,47 +316,58 @@ final class TranscriptionEngine {
             diagLog("[ENGINE-3] AEC disabled — conflicts with system audio capture")
         }
 
-        diagLog("[ENGINE-3] starting mic capture, targetMicID=\(String(describing: targetMicID)), aec=\(useAEC)")
-        startMicStream(
-            locale: locale,
-            vadManager: vadManager,
-            deviceID: targetMicID,
-            echoCancellation: useAEC
-        )
+        if transcriptionModel == .assemblyAI {
+            // AssemblyAI merged-stream mode: combine mic + system into one stream
+            diagLog("[ENGINE-3] starting merged stream for AssemblyAI, targetMicID=\(String(describing: targetMicID))")
+            await startMergedStream(
+                locale: locale,
+                vadManager: vadManager,
+                micDeviceID: targetMicID
+            )
+        } else {
+            // Existing dual-stream mode for local backends
+            diagLog("[ENGINE-3] starting mic capture, targetMicID=\(String(describing: targetMicID)), aec=\(useAEC)")
+            startMicStream(
+                locale: locale,
+                vadManager: vadManager,
+                deviceID: targetMicID,
+                echoCancellation: useAEC
+            )
 
-        // Check for immediate mic capture failure
-        if let micError = micCapture.captureError {
-            diagLog("[ENGINE-3-FAIL] mic capture error: \(micError)")
-            lastError = micError
-        }
+            // Check for immediate mic capture failure
+            if let micError = micCapture.captureError {
+                diagLog("[ENGINE-3-FAIL] mic capture error: \(micError)")
+                lastError = micError
+            }
 
-        // Health check: if mic produces no audio within 5 seconds, retry once
-        // without AEC before surfacing the error.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard let self, self.isRunning else { return }
-            if !self.micCapture.hasCapturedFrames && self.micCapture.captureError == nil {
-                if useAEC {
-                    diagLog("[ENGINE-HEALTH] no mic audio after 5s with AEC, retrying without")
-                    self.micCapture.finishStream()
-                    await self.micTask?.value
-                    self.micTask = nil
-                    self.micCapture.stop()
-                    self.startMicStream(
-                        locale: locale,
-                        vadManager: vadManager,
-                        deviceID: targetMicID,
-                        echoCancellation: false
-                    )
-                } else {
-                    diagLog("[ENGINE-HEALTH] no mic audio after 5s")
-                    self.lastError = "Microphone is not producing audio. Check your input device in System Settings."
+            // Health check: if mic produces no audio within 5 seconds, retry once
+            // without AEC before surfacing the error.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, self.isRunning else { return }
+                if !self.micCapture.hasCapturedFrames && self.micCapture.captureError == nil {
+                    if useAEC {
+                        diagLog("[ENGINE-HEALTH] no mic audio after 5s with AEC, retrying without")
+                        self.micCapture.finishStream()
+                        await self.micTask?.value
+                        self.micTask = nil
+                        self.micCapture.stop()
+                        self.startMicStream(
+                            locale: locale,
+                            vadManager: vadManager,
+                            deviceID: targetMicID,
+                            echoCancellation: false
+                        )
+                    } else {
+                        diagLog("[ENGINE-HEALTH] no mic audio after 5s")
+                        self.lastError = "Microphone is not producing audio. Check your input device in System Settings."
+                    }
                 }
             }
-        }
 
-        // 3. Start system audio capture
-        await startSystemAudioStream(locale: locale, vadManager: vadManager)
+            // 3. Start system audio capture
+            await startSystemAudioStream(locale: locale, vadManager: vadManager)
+        }
 
         assetStatus = "Transcribing (\(micBackend?.displayName ?? transcriptionModel.displayName))"
         diagLog("[ENGINE-6] all transcription tasks started")
@@ -514,6 +547,17 @@ final class TranscriptionEngine {
         }
         diarizationManager = nil
 
+        // Finalize AssemblyAI resources
+        assemblyAIBackend?.disconnect()
+        assemblyAIBackend = nil
+        if let writer = liveTranscriptWriter, let startTime = sessionStartTime {
+            let duration = Date.now.timeIntervalSince(startTime)
+            try? writer.finalize(duration: duration, participants: [])
+        }
+        liveTranscriptWriter = nil
+        audioMixer = nil
+        sessionStartTime = nil
+
         micBackend = nil
         systemBackend = nil
         transcriptStore.volatileYouText = ""
@@ -548,6 +592,11 @@ final class TranscriptionEngine {
         Task { await systemCapture.stop() }
         micCapture.stop()
         currentMicDeviceID = 0
+        assemblyAIBackend?.disconnect()
+        assemblyAIBackend = nil
+        liveTranscriptWriter = nil
+        audioMixer = nil
+        sessionStartTime = nil
         micBackend = nil
         systemBackend = nil
         transcriptStore.volatileYouText = ""
@@ -669,6 +718,108 @@ final class TranscriptionEngine {
         micTask = Task.detached {
             await micTranscriber.run(stream: micStream)
         }
+    }
+
+    /// AssemblyAI merged-stream mode: merge mic + system audio into a single stream,
+    /// send to one AssemblyAI backend with speaker diarization.
+    private func startMergedStream(
+        locale: Locale,
+        vadManager: VadManager,
+        micDeviceID: AudioDeviceID
+    ) async {
+        var micStream = micCapture.bufferStream(deviceID: micDeviceID, echoCancellation: false)
+        if let recorder = audioRecorder {
+            micStream = Self.tappedStream(micStream) { buffer in
+                recorder.writeMicBuffer(buffer)
+            }
+        }
+
+        let store = transcriptStore
+        let writer = liveTranscriptWriter
+        let startTime = sessionStartTime ?? .now
+
+        guard let micBackend else {
+            lastError = "Failed to create transcriber. Try restarting."
+            isRunning = false
+            assetStatus = "Ready"
+            return
+        }
+
+        let mixer = AudioMixer(backend: assemblyAIBackend)
+        self.audioMixer = mixer
+
+        diagLog("[ENGINE-MERGED-1] starting system audio capture for merge...")
+        let sysStreams: SystemAudioCapture.CaptureStreams
+        do {
+            sysStreams = try await systemCapture.bufferStream()
+            diagLog("[ENGINE-MERGED-2] system audio capture started OK")
+        } catch {
+            let msg = "Failed to start system audio: \(error.localizedDescription)"
+            diagLog("[ENGINE-MERGED-FAIL] \(msg)")
+            lastError = msg
+            return
+        }
+
+        var sysStream = sysStreams.systemAudio
+        if let recorder = audioRecorder {
+            sysStream = Self.tappedStream(sysStream) { buffer in
+                recorder.writeSysBuffer(buffer)
+            }
+        }
+
+        let mergedStream = mixer.mergedStream(mic: micStream, system: sysStream)
+
+        guard let mergedTranscriber = makeTranscriber(
+            locale: locale,
+            speaker: .you,  // Speaker attribution handled by backend via parseSpeakerText
+            vadManager: vadManager,
+            onPartial: { text in
+                Task { @MainActor in store.volatileYouText = text }
+            },
+            onFinal: { [weak self] text in
+                Task { @MainActor in
+                    store.volatileYouText = ""
+                    let (speaker, cleanText) = Self.parseSpeakerText(text)
+                    store.append(Utterance(text: cleanText, speaker: speaker))
+                    let elapsed = Date.now.timeIntervalSince(startTime)
+                    writer?.appendUtterance(
+                        speaker: speaker.displayLabel,
+                        text: cleanText,
+                        timestamp: elapsed
+                    )
+                }
+            }
+        ) else {
+            lastError = "Failed to create merged transcriber. Try restarting."
+            isRunning = false
+            assetStatus = "Ready"
+            return
+        }
+
+        diagLog("[ENGINE-MERGED-3] merged transcriber started")
+        micTask = Task.detached {
+            await mergedTranscriber.run(stream: mergedStream)
+        }
+    }
+
+    /// Parse "[Speaker A] text" format from AssemblyAI backend into Speaker + clean text.
+    private static func parseSpeakerText(_ text: String) -> (Speaker, String) {
+        guard text.hasPrefix("[") else { return (.them, text) }
+        guard let closeBracket = text.firstIndex(of: "]") else { return (.them, text) }
+
+        let label = String(text[text.index(after: text.startIndex)..<closeBracket])
+        let cleanText = String(text[text.index(after: closeBracket)...]).trimmingCharacters(in: .whitespaces)
+
+        if label == "You" || label.contains("Klemens") || label.contains("Stelk") {
+            return (.you, cleanText)
+        } else if label.hasPrefix("Speaker ") {
+            let suffix = label.dropFirst("Speaker ".count)
+            if let first = suffix.first, first.isLetter {
+                let n = Int(first.asciiValue! - Character("A").asciiValue!) + 1
+                return (.remote(n), cleanText)
+            }
+        }
+        return (.them, cleanText)
     }
 
     private func startSystemAudioStream(

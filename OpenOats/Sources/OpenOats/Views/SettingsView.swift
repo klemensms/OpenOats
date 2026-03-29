@@ -285,6 +285,15 @@ private struct TranscriptionSettingsTab: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if settings.transcriptionModel == .assemblyAI {
+                        SecureField("AssemblyAI API Key", text: $settings.assemblyAIApiKey)
+                            .font(.system(size: 12, design: .monospaced))
+                        Text("Get your API key from assemblyai.com/dashboard. Audio is streamed to AssemblyAI for transcription ($0.57/hr with speaker diarization).")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     Toggle("Show live transcript", isOn: $settings.showLiveTranscript)
                         .font(.system(size: 12))
                     Text("When disabled, the transcript panel is hidden during meetings. Transcription still runs in the background for suggestions and notes.")
